@@ -1,6 +1,6 @@
 <div align="center">
 
-# dune-voice-relay
+# Dune Voice Relay
 
 **Proximity voice chat for self-hosted Dune: Awakening servers**
 
