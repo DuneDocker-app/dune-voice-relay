@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build and test
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      # The build compiles the signed-token library (authbuffer/) on the Director's Alpine base,
+      # checks its exports, writes C-made test tokens, and runs the Go tests against them.
+      - name: Build the image (runs the tests)
+        run: docker build -t dune-voice-relay:ci .
+      - name: Check the sync script
+        run: bash -n scripts/sync-to-selfhost.sh

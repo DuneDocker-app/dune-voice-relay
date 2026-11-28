@@ -147,6 +147,24 @@ func (c *testClient) inbox() [][]byte {
 }
 
 func token(t *testing.T, openID, room string) string {
+	b, err := mintToken([]byte(testAppKey), 1000000001, openID, room, time.Unix(1_800_000_000, 0), 24*time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// expiredToken ran out one second before the test clock.
+func expiredToken(t *testing.T, openID, room string) string {
+	b, err := mintToken([]byte(testAppKey), 1000000001, openID, room, time.Unix(1_800_000_000-3600, 0), time.Hour, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(b)
+}
+
+// stockToken is a well-formed Director TEA token, which the relay no longer accepts.
+func stockToken(t *testing.T, openID, room string) string {
 	enc, err := symmetryEncrypt(encodeAuthPlain(authBuffer{Version: 1, OpenID: openID, AppID: 1000000001,
 		Expiry: directorExpiry, Privileges: directorPrivileges, RoomID: room}), []byte(testAppKey), func(n int) []byte {
 		b := make([]byte, n)
@@ -354,6 +372,8 @@ func TestAuthRejects(t *testing.T) {
 		{"other voice ID", "10005", "bg_0_Survival_1", token(t, "13628", "bg_0_Survival_1"), rejectMismatch},
 		{"other room", "10005", "bg_0_Survival_1", token(t, "10005", "bg_0_Overmap"), rejectMismatch},
 		{"garbage", "10005", "bg_0_Survival_1", "00112233445566778899aabbccddeeff", rejectBadToken},
+		{"stock TEA token", "10005", "bg_0_Survival_1", stockToken(t, "10005", "bg_0_Survival_1"), rejectBadToken},
+		{"expired", "10005", "bg_0_Survival_1", expiredToken(t, "10005", "bg_0_Survival_1"), rejectExpired},
 	}
 	for _, tc := range cases {
 		c := newClient(t, s, fc)
@@ -402,6 +422,69 @@ func TestFailedAuthsBlockIP(t *testing.T) {
 	clk.t = clk.t.Add(authFailWindow + time.Second)
 	s.tick()
 	newClientAt(t, s, fc, a) // unblocked
+}
+
+func TestStatsSummary(t *testing.T) {
+	s, fc, clk := newTestServer(t)
+	var lines []string
+	s.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	stats := func() []string {
+		var out []string
+		for _, l := range lines {
+			if strings.HasPrefix(l, "last ") {
+				out = append(out, l)
+			}
+		}
+		return out
+	}
+	s.tick() // starts the period
+	clk.t = clk.t.Add(statsEvery)
+	s.tick()
+	if len(stats()) != 0 {
+		t.Fatalf("idle relay logged a summary: %v", stats())
+	}
+	a := join(t, s, fc, "10005", "bg_0_Survival_1", 0, 0)
+	b := join(t, s, fc, "13628", "bg_0_Survival_1", 100, 0)
+	for i := 0; i < 3; i++ {
+		a.sendInner(audioMsg(uint32(i+1), "abc"))
+	}
+	_ = b
+	clk.t = clk.t.Add(statsEvery)
+	s.tick()
+	got := stats()
+	if len(got) != 1 || !strings.Contains(got[0], "2 in relay, 1 room(s)") || !strings.Contains(got[0], "audio 3 frames in, 3 forwarded") {
+		t.Fatalf("summary: %v", got)
+	}
+	lines = nil
+	clk.t = clk.t.Add(30 * time.Second) // not a full period yet
+	s.tick()
+	if len(stats()) != 0 {
+		t.Fatalf("summary before the period ended: %v", stats())
+	}
+}
+
+func TestLogsBlockStockTokenAndExpiry(t *testing.T) {
+	s, fc, _ := newTestServer(t)
+	var lines []string
+	s.logf = func(format string, args ...any) { lines = append(lines, fmt.Sprintf(format, args...)) }
+	ip := net.IPv4(203, 0, 113, 10)
+	for i := 0; i < authFailLimit; i++ {
+		c := newClientAt(t, s, fc, &net.UDPAddr{IP: ip, Port: 5000 + i})
+		c.sendInner(authMsg("10005", "bg_0_Survival_1", stockToken(t, "10005", "bg_0_Survival_1")))
+		c.inbox()
+	}
+	all := strings.Join(lines, "\n")
+	if !strings.Contains(all, "stock Director token") {
+		t.Fatalf("stock token not named:\n%s", all)
+	}
+	if n := strings.Count(all, "blocking new handshakes from 203.0.113.10"); n != 1 {
+		t.Fatalf("block logged %d times:\n%s", n, all)
+	}
+	lines = nil
+	join(t, s, fc, "13628", "bg_0_Survival_1", 0, 0)
+	if !strings.Contains(strings.Join(lines, "\n"), "token valid until 2027-01-16 08:00 UTC") {
+		t.Fatalf("join line has no expiry: %v", lines)
+	}
 }
 
 func TestRejectLogsQuotedAndLimited(t *testing.T) {
@@ -585,6 +668,113 @@ func TestPendingLimitPerIP(t *testing.T) {
 	}
 	if len(s.sessions) != s.maxPendingIP {
 		t.Fatalf("pending sessions from one IP = %d, want %d", len(s.sessions), s.maxPendingIP)
+	}
+}
+
+// helloWithCookie sends HELLO, takes the RETRY cookie, and sends HELLO again with it; it returns
+// what came back to the second HELLO.
+func helloWithCookie(s *server, fc *fakeConn, a *net.UDPAddr, pub []byte) [][]byte {
+	s.handle(helloPkt(pub, nil), a)
+	got := fc.take(a)
+	if len(got) != 1 || got[0][4] != tRetry {
+		return nil
+	}
+	s.handle(helloPkt(pub, got[0][5:]), a)
+	return fc.take(a)
+}
+
+func newPub() []byte {
+	priv, _ := ecdh.X25519().GenerateKey(rand.Reader)
+	return priv.PublicKey().Bytes()
+}
+
+func TestIPv6Slash64SharesPerAddressLimits(t *testing.T) {
+	s, fc, _ := newTestServer(t)
+	for i := 1; i <= 10; i++ {
+		a := &net.UDPAddr{IP: net.ParseIP(fmt.Sprintf("2001:db8:1:2::%x", i)), Port: 2000 + i}
+		helloWithCookie(s, fc, a, newPub())
+	}
+	if len(s.sessions) != s.maxPendingIP {
+		t.Fatalf("pending sessions from one /64 = %d, want %d", len(s.sessions), s.maxPendingIP)
+	}
+	other := &net.UDPAddr{IP: net.ParseIP("2001:db8:1:3::1"), Port: 3000}
+	if got := helloWithCookie(s, fc, other, newPub()); len(got) != 1 || got[0][4] != tChallenge {
+		t.Fatal("another /64 was limited too")
+	}
+	if addrKey(net.ParseIP("::ffff:192.0.2.7")) != "192.0.2.7" {
+		t.Fatal("IPv4-mapped addresses must key as their IPv4 address")
+	}
+}
+
+func TestFailedAuthsBlockWholeSlash64(t *testing.T) {
+	s, fc, _ := newTestServer(t)
+	for i := 0; i < authFailLimit; i++ {
+		c := newClientAt(t, s, fc, &net.UDPAddr{IP: net.ParseIP(fmt.Sprintf("2001:db8:5:6::%x", i+1)), Port: 4000 + i})
+		c.sendInner(authMsg("10005", "bg_0_Survival_1", "00112233445566778899aabbccddeeff"))
+		c.inbox()
+	}
+	if got := helloWithCookie(s, fc, &net.UDPAddr{IP: net.ParseIP("2001:db8:5:6::ff"), Port: 4100}, newPub()); got != nil {
+		t.Fatal("a new address in the blocked /64 still gets handshake replies")
+	}
+}
+
+// A resent HELLO with the same key gets the same CHALLENGE and no second session, without new
+// key agreements; a different key from the same address replaces the pending session.
+func TestResentHelloReusesChallenge(t *testing.T) {
+	s, fc, _ := newTestServer(t)
+	a := nextAddr()
+	pub := newPub()
+	first := helloWithCookie(s, fc, a, pub)
+	s.handle(helloPkt(pub, nil), a)
+	cookie := fc.take(a)[0][5:]
+	s.handle(helloPkt(pub, cookie), a)
+	again := fc.take(a)
+	if len(first) != 1 || len(again) != 1 || !bytes.Equal(first[0], again[0]) || len(s.sessions) != 1 {
+		t.Fatalf("resend: %d sessions, same challenge %v", len(s.sessions), len(again) == 1 && bytes.Equal(first[0], again[0]))
+	}
+	helloWithCookie(s, fc, a, newPub())
+	if len(s.sessions) != 1 {
+		t.Fatalf("new key from the same address left %d sessions", len(s.sessions))
+	}
+}
+
+func TestHandshakeRateLimit(t *testing.T) {
+	s, fc, clk := newTestServer(t)
+	s.maxPendingIP, s.maxPending = 100, 1000
+	ip := net.IPv4(198, 51, 100, 20)
+	challenges := func(n, port int) int {
+		count := 0
+		for i := 0; i < n; i++ {
+			got := helloWithCookie(s, fc, &net.UDPAddr{IP: ip, Port: port + i}, newPub())
+			if len(got) == 1 && got[0][4] == tChallenge {
+				count++
+			}
+		}
+		return count
+	}
+	if got := challenges(20, 10000); got != int(handshakeBurst) {
+		t.Fatalf("burst of handshakes from one address = %d, want %d", got, int(handshakeBurst))
+	}
+	clk.t = clk.t.Add(time.Second)
+	if got := challenges(20, 20000); got != int(handshakeRate) {
+		t.Fatalf("handshakes after 1 s = %d, want %d", got, int(handshakeRate))
+	}
+}
+
+func TestPlainReplyRateLimit(t *testing.T) {
+	s, fc, _ := newTestServer(t)
+	a := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 50), Port: 9}
+	ping := append([]byte(magic), tPing, 1, 2, 3, 4, 5, 6, 7, 8)
+	for i := 0; i < 100; i++ {
+		s.handle(ping, a)
+	}
+	if got := len(fc.take(a)); got != int(plainReplyBurst) {
+		t.Fatalf("PONGs to one address = %d, want %d", got, int(plainReplyBurst))
+	}
+	b := &net.UDPAddr{IP: net.IPv4(203, 0, 113, 51), Port: 9}
+	s.handle(ping, b)
+	if got := len(fc.take(b)); got != 1 {
+		t.Fatal("another address was limited too")
 	}
 }
 

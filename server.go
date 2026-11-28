@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"crypto/ecdh"
 	"crypto/hmac"
 	"crypto/rand"
@@ -21,22 +22,65 @@ const (
 
 	cookieEpoch     = 30 * time.Second
 	replaceSilence  = 3 * time.Second // a live session for a voice ID is only replaced from its own IP
-	authFailLimit   = 5               // failed AUTHs per IP per authFailWindow before new handshakes are refused
+	authFailLimit   = 5               // failed AUTHs per address key per authFailWindow before new handshakes are refused
 	authFailWindow  = time.Minute
 	rejectLogPeriod = 10 * time.Second
+	statsEvery      = time.Minute // summary line period
+
+	// Replies to addresses that haven't completed a handshake (PONG, RETRY, CHALLENGE), per
+	// address key and in total, so the relay can't be used to reflect traffic at volume.
+	plainReplyRate, plainReplyBurst   = 10.0, 20.0
+	plainReplyTotal, plainReplyTotalB = 2000.0, 4000.0
+	// New handshakes (each costs three X25519 operations), per address key and in total.
+	handshakeRate, handshakeBurst   = 2.0, 5.0
+	handshakeTotal, handshakeTotalB = 500.0, 1000.0
 )
+
+// addrKey groups addresses for the per-address limits: one IPv4 address, or one IPv6 /64 (a
+// single host usually controls a whole /64, so per-address IPv6 limits would mean nothing).
+func addrKey(ip net.IP) string {
+	if v4 := ip.To4(); v4 != nil {
+		return v4.String()
+	}
+	return ip.Mask(net.CIDRMask(64, 128)).String() + "/64"
+}
+
+// bucket is a token bucket: rate tokens per second, up to burst.
+type bucket struct {
+	tokens float64
+	at     time.Time
+}
+
+func (b *bucket) take(now time.Time, rate, burst float64) bool {
+	if b.at.IsZero() {
+		b.tokens = burst
+	} else {
+		b.tokens = min(burst, b.tokens+now.Sub(b.at).Seconds()*rate)
+	}
+	b.at = now
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
+}
 
 type packetConn interface {
 	WriteToUDP(b []byte, addr *net.UDPAddr) (int, error)
 }
 
 type session struct {
-	id      uint64
-	addr    *net.UDPAddr // the address that completed the handshake; packets from elsewhere are dropped
-	ip      string
-	keys    sessionKeys
-	sendSeq uint64
-	recv    replayWindow
+	id   uint64
+	addr *net.UDPAddr // the address that completed the handshake; packets from elsewhere are dropped
+	ip   string
+	key  string // addrKey(addr.IP), for the per-address limits
+	// The handshake as sent, so a resent HELLO (lost CHALLENGE) gets the same answer without
+	// new key agreements.
+	clientPub []byte
+	challenge []byte
+	keys      sessionKeys
+	sendSeq   uint64
+	recv      replayWindow
 
 	authed          bool
 	voiceID, roomID string
@@ -81,6 +125,71 @@ type server struct {
 	byVoice   map[string]*session
 	fails     map[string]*authFails
 	rejectLog map[string]time.Time
+
+	plainReplies, handshakes       map[string]*bucket
+	plainRepliesAll, handshakesAll bucket
+
+	stats relayStats
+}
+
+// relayStats counts one summary period (statsEvery); tick logs and resets it.
+type relayStats struct {
+	since                                 time.Time
+	pktsIn, bytesIn, pktsOut, bytesOut    uint64
+	framesIn, framesOut                   uint64 // audio frames received, and copies forwarded
+	dropPlain, dropHandshake, dropSession uint64 // rate-limited: PONG/RETRY, handshakes, session packets
+	rejectsUnlogged                       uint64
+}
+
+func (s *server) write(b []byte, addr *net.UDPAddr) error {
+	s.stats.pktsOut++
+	s.stats.bytesOut += uint64(len(b))
+	_, err := s.conn.WriteToUDP(b, addr)
+	return err
+}
+
+// logStats writes the summary line when anyone is connected or something was dropped, so an
+// idle relay stays quiet.
+func (s *server) logStats(now time.Time) {
+	st := &s.stats
+	if st.since.IsZero() {
+		st.since = now
+		return
+	}
+	if now.Sub(st.since) < statsEvery {
+		return
+	}
+	rooms := map[string]bool{}
+	for _, x := range s.byVoice {
+		rooms[x.roomID] = true
+	}
+	if len(s.byVoice) > 0 || st.dropPlain+st.dropHandshake+st.dropSession+st.rejectsUnlogged > 0 {
+		s.logf("last %s: %d in relay, %d room(s); in %d pkts %d KB, out %d pkts %d KB; audio %d frames in, %d forwarded; "+
+			"rate-limited: %d replies, %d handshakes, %d session pkts; %d reject line(s) not logged",
+			now.Sub(st.since).Round(time.Second), len(s.byVoice), len(rooms), st.pktsIn, st.bytesIn/1024,
+			st.pktsOut, st.bytesOut/1024, st.framesIn, st.framesOut, st.dropPlain, st.dropHandshake,
+			st.dropSession, st.rejectsUnlogged)
+	}
+	*st = relayStats{since: now}
+}
+
+func (s *server) allow(m map[string]*bucket, all *bucket, key string, rate, burst, totalRate, totalBurst float64) bool {
+	now := s.now()
+	b := m[key]
+	if b == nil {
+		b = &bucket{}
+		m[key] = b
+	}
+	// Check the per-key budget first, so one noisy address can't drain the shared one.
+	return b.take(now, rate, burst) && all.take(now, totalRate, totalBurst)
+}
+
+func (s *server) allowPlainReply(key string) bool {
+	ok := s.allow(s.plainReplies, &s.plainRepliesAll, key, plainReplyRate, plainReplyBurst, plainReplyTotal, plainReplyTotalB)
+	if !ok {
+		s.stats.dropPlain++
+	}
+	return ok
 }
 
 func newServer(conn packetConn, appKey []byte, appID uint32, identity *ecdh.PrivateKey, logf func(string, ...any)) *server {
@@ -107,20 +216,24 @@ func newServer(conn packetConn, appKey []byte, appID uint32, identity *ecdh.Priv
 		byVoice:        map[string]*session{},
 		fails:          map[string]*authFails{},
 		rejectLog:      map[string]time.Time{},
+		plainReplies:   map[string]*bucket{},
+		handshakes:     map[string]*bucket{},
 	}
 }
 
 // handle processes one datagram. Callers serialise calls (the UDP loop holds s.mu).
 func (s *server) handle(p []byte, addr *net.UDPAddr) {
+	s.stats.pktsIn++
+	s.stats.bytesIn += uint64(len(p))
 	if len(p) < 5 || len(p) > maxPacket || string(p[:4]) != magic {
 		return
 	}
 	switch p[4] {
 	case tPing:
-		if len(p) == 13 {
+		if len(p) == 13 && s.allowPlainReply(addrKey(addr.IP)) {
 			out := slices.Clone(p)
 			out[4] = tPong
-			_, err := s.conn.WriteToUDP(out, addr)
+			err := s.write(out, addr)
 			if s.logPings {
 				s.logf("ping from %s (reply error: %v)", addr, err)
 			}
@@ -155,34 +268,51 @@ func (s *server) handleHello(p []byte, addr *net.UDPAddr) {
 	if len(p) < helloMinLen || p[5] != protoVer {
 		return
 	}
-	ip := addr.IP.String()
+	ip, key := addr.IP.String(), addrKey(addr.IP)
 	now := s.now()
-	if f := s.fails[ip]; f != nil && now.Before(f.until) {
+	if f := s.fails[key]; f != nil && now.Before(f.until) {
 		return
 	}
 	clientPubB, gotCookie := p[6:38], p[38:38+cookieLen]
 	if !s.cookieOK(addr, clientPubB, gotCookie) {
+		if !s.allowPlainReply(key) {
+			return
+		}
 		out := make([]byte, 0, retryLen)
 		out = append(append(append(out, magic...), tRetry), s.cookie(addr, clientPubB, now.UnixNano()/int64(cookieEpoch))...)
-		_, _ = s.conn.WriteToUDP(out, addr)
+		_ = s.write(out, addr)
 		return
 	}
-	pending, pendingIP := 0, 0
+	pending, pendingKey := 0, 0
 	for _, x := range s.sessions {
-		if !x.authed {
-			pending++
-			if x.ip == ip {
-				pendingIP++
+		if x.authed {
+			continue
+		}
+		if x.addr.Port == addr.Port && x.addr.IP.Equal(addr.IP) {
+			// A resent HELLO (lost CHALLENGE): the same key gets the same answer, with no new key
+			// agreements; a new key from this address replaces the pending session.
+			if bytes.Equal(x.clientPub, clientPubB) {
+				if s.allowPlainReply(key) {
+					_ = s.write(x.challenge, addr)
+				}
+				return
 			}
-			// A resent HELLO (lost CHALLENGE) must not create a second session for this key.
-			if x.addr.Port == addr.Port && x.addr.IP.Equal(addr.IP) {
-				s.remove(x, "")
-				pending--
-				pendingIP--
-			}
+			s.remove(x, "")
+			continue
+		}
+		pending++
+		if x.key == key {
+			pendingKey++
 		}
 	}
-	if pending >= s.maxPending || pendingIP >= s.maxPendingIP {
+	if pending >= s.maxPending || pendingKey >= s.maxPendingIP {
+		return
+	}
+	if !s.allow(s.handshakes, &s.handshakesAll, key, handshakeRate, handshakeBurst, handshakeTotal, handshakeTotalB) {
+		s.stats.dropHandshake++
+		return
+	}
+	if !s.allowPlainReply(key) {
 		return
 	}
 	clientPub, err := ecdh.X25519().NewPublicKey(clientPubB)
@@ -213,8 +343,6 @@ func (s *server) handleHello(p []byte, addr *net.UDPAddr) {
 	if err != nil {
 		return
 	}
-	s.sessions[id] = &session{id: id, addr: addr, ip: ip, keys: keys, created: now, lastSeen: now,
-		bucket: s.ratePerSec, bucketAt: now}
 	out := make([]byte, 0, challengeLen)
 	out = append(out, magic...)
 	out = append(out, tChallenge)
@@ -222,7 +350,9 @@ func (s *server) handleHello(p []byte, addr *net.UDPAddr) {
 	out = append(out, ephPub...)
 	out = append(out, staticPub...)
 	out = append(out, salt...)
-	_, _ = s.conn.WriteToUDP(out, addr)
+	s.sessions[id] = &session{id: id, addr: addr, ip: ip, key: key, keys: keys, created: now, lastSeen: now,
+		bucket: s.ratePerSec, bucketAt: now, clientPub: bytes.Clone(clientPubB), challenge: out}
+	_ = s.write(out, addr)
 }
 
 func (s *server) handleSealed(p []byte, addr *net.UDPAddr) {
@@ -247,6 +377,7 @@ func (s *server) handleSealed(p []byte, addr *net.UDPAddr) {
 	}
 	x.bucketAt = now
 	if x.bucket < 1 {
+		s.stats.dropSession++
 		return
 	}
 	x.bucket--
@@ -280,32 +411,37 @@ func (s *server) handleInner(x *session, inner []byte) {
 		if r.bad || len(r.b) == 0 || len(r.b) > maxAudioPayload {
 			return
 		}
+		s.stats.framesIn++
 		s.route(x, frameSeq, codec, r.b)
 	case mBye:
 		s.remove(x, "bye")
 	}
 }
 
-// logReject logs at most one reject line per IP per rejectLogPeriod. Client-supplied strings
-// are quoted, so they can't forge log lines.
-func (s *server) logReject(ip, voice, room, why string) {
+// logReject logs at most one reject line per address key per rejectLogPeriod. Client-supplied
+// strings are quoted, so they can't forge log lines.
+func (s *server) logReject(x *session, voice, room, why string) {
 	now := s.now()
-	if last, ok := s.rejectLog[ip]; ok && now.Sub(last) < rejectLogPeriod {
+	if last, ok := s.rejectLog[x.key]; ok && now.Sub(last) < rejectLogPeriod {
+		s.stats.rejectsUnlogged++
 		return
 	}
-	s.rejectLog[ip] = now
-	s.logf("reject voiceId=%q room=%q from %s: %s", voice, room, ip, why)
+	s.rejectLog[x.key] = now
+	s.logf("reject voiceId=%q room=%q from %s: %s", voice, room, x.ip, why)
 }
 
-func (s *server) noteAuthFail(ip string) {
+func (s *server) noteAuthFail(key string) {
 	now := s.now()
-	f := s.fails[ip]
+	f := s.fails[key]
 	if f == nil || now.Sub(f.since) > authFailWindow {
 		f = &authFails{since: now}
-		s.fails[ip] = f
+		s.fails[key] = f
 	}
 	f.count++
 	if f.count >= authFailLimit {
+		if !now.Before(f.until) {
+			s.logf("blocking new handshakes from %s for %s after %d failed logins", key, authFailWindow, f.count)
+		}
 		f.until = now.Add(authFailWindow)
 	}
 }
@@ -317,13 +453,17 @@ func (s *server) handleAuth(x *session, r *reader) {
 	}
 	reject := func(reason byte, why string) {
 		s.send(x, []byte{mReject, reason})
-		s.logReject(x.ip, voice, room, why)
+		s.logReject(x, voice, room, why)
 		if reason != rejectFull && reason != rejectBusy {
-			s.noteAuthFail(x.ip)
+			s.noteAuthFail(x.key)
 		}
 		s.remove(x, "")
 	}
-	a, err := decodeToken(tok, s.appKey)
+	a, err := decodeToken(tok, s.appKey, s.now())
+	if err == errTokenExpired {
+		reject(rejectExpired, err.Error())
+		return
+	}
 	if err != nil {
 		reject(rejectBadToken, err.Error())
 		return
@@ -367,7 +507,8 @@ func (s *server) handleAuth(x *session, r *reader) {
 	s.byVoice[voice] = x
 	s.send(x, []byte{mWelcome})
 	if changed {
-		s.logf("joined voiceId=%q room=%q from %s (%d in relay)", voice, room, x.ip, len(s.byVoice))
+		s.logf("joined voiceId=%q room=%q from %s (%d in relay, token valid until %s)", voice, room, x.ip,
+			len(s.byVoice), time.Unix(int64(a.ExpiresAt), 0).UTC().Format("2006-01-02 15:04 UTC"))
 	}
 }
 
@@ -410,6 +551,7 @@ func (s *server) route(speaker *session, frameSeq uint32, codec byte, payload []
 			fwd = append(fwd, payload...)
 		}
 		s.send(l, fwd)
+		s.stats.framesOut++
 	}
 }
 
@@ -452,6 +594,7 @@ func (s *server) peersOf(l *session) []string {
 
 // tick drops idle sessions and sends PEERS on change (and every peersEvery).
 func (s *server) tick() {
+	s.logStats(s.now())
 	now := s.now()
 	for _, x := range s.sessions {
 		if (x.authed && now.Sub(x.lastSeen) > s.idleTimeout) || (!x.authed && now.Sub(x.created) > s.pendingTimeout) {
@@ -466,6 +609,15 @@ func (s *server) tick() {
 	for ip, t := range s.rejectLog {
 		if now.Sub(t) > rejectLogPeriod {
 			delete(s.rejectLog, ip)
+		}
+	}
+	// An idle bucket refills to its burst within seconds; drop it rather than keep one per
+	// address ever seen.
+	for _, m := range []map[string]*bucket{s.plainReplies, s.handshakes} {
+		for k, b := range m {
+			if now.Sub(b.at) > time.Minute {
+				delete(m, k)
+			}
 		}
 	}
 	for _, l := range s.byVoice {
@@ -484,7 +636,7 @@ func (s *server) tick() {
 
 func (s *server) send(x *session, inner []byte) {
 	x.sendSeq++
-	_, _ = s.conn.WriteToUDP(sealPacket(x.keys.s2c, x.id, x.sendSeq, inner), x.addr)
+	_ = s.write(sealPacket(x.keys.s2c, x.id, x.sendSeq, inner), x.addr)
 }
 
 func (s *server) remove(x *session, why string) {
