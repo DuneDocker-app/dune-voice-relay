@@ -36,6 +36,12 @@ Then forward **UDP 19790** on your router to the host.
 | `dune voice-relay disable` | Stop and remove the relay; restart the Director to stop tokens |
 | `dune voice-relay rotate-key` | New AppKey; old tokens stop working until the Director restarts |
 
+The same controls are in the Dune Docker console under **Settings → Voice Relay**:
+
+<p align="center">
+  <img src="docs/console-settings.png" alt="Voice Relay section in the Dune Docker console settings" width="720">
+</p>
+
 ## Client setup
 
 In the client's `gmeshim.ini`:
