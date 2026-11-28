@@ -1,104 +1,102 @@
+<div align="center">
+
 # dune-voice-relay
 
-Proximity voice chat for self-hosted Dune: Awakening servers.
+**Proximity voice chat for self-hosted Dune: Awakening servers**
 
-The game's proximity voice runs on Tencent GME, and the client's GME AppID is fixed in
-`Audio.pak`, so a self-hosted server can't use Tencent's voice service. This relay replaces it.
-Players who install the [gme-voice-shim](https://github.com/DuneDocker-app/gme-voice-shim)
-client file (a replacement `gmesdk.dll`) send their microphone audio to the relay. The relay
-forwards it to players in the same map within voice range, and the game plays it from the
-speaking player's character, with the in-game talking indicators.
+![Go](https://img.shields.io/badge/Go-1.26-00ADD8) ![Docker](https://img.shields.io/badge/Docker-Ready-brightgreen) ![Transport](https://img.shields.io/badge/Transport-UDP%2019790-blue) ![Encryption](https://img.shields.io/badge/Encryption-X25519%20%2B%20AES--GCM-blue) ![Self--Hosted](https://img.shields.io/badge/Self--Hosted-Yes-brightgreen) ![Status](https://img.shields.io/badge/Status-Experimental-orange) [![DuneDocker.app](https://img.shields.io/badge/Website-DuneDocker.app-f47fff)](https://dunedocker.app/)
 
-Players without the client file are unaffected: they hear nothing and send nothing.
+</div>
 
-## Running it
+The game's voice chat runs on Tencent GME, and its AppID is fixed in the client, so self-hosted
+servers can't use it. This relay takes its place: players running the
+[gme-voice-shim](https://github.com/DuneDocker-app/gme-voice-shim) client file send their
+microphone to the relay, which forwards it to nearby players in the same map. The game plays it
+from the speaker's character, talking indicators included.
 
-The supported way is through Dune Docker, which builds this image, stores the secrets and makes
-the Director issue voice tokens:
+Players without the client file play normally; they just don't hear or send voice.
+
+## Quick start
+
+The relay is built and run by [Dune Docker](https://dunedocker.app/):
 
 ```bash
-dune voice-relay enable                     # UDP 19790, 100 m voice range
-dune voice-relay enable --port N            # another port
-dune voice-relay enable --max-range 15000   # voice range cap in cm (1000-50000)
-dune restart director                       # restarts Survival_1 too
+dune voice-relay enable     # UDP 19790, 100 m range
+dune restart director       # issues voice tokens (restarts Survival_1 too)
 ```
 
-- `dune voice-relay status`: whether it is enabled, the container's health, the relay's identity
-  fingerprint, and whether the Director issues tokens.
-- `dune voice-relay disable`: stops and removes the container and image. Restart the Director
-  to stop issuing tokens.
-- `dune voice-relay rotate-key`: replaces the GME AppKey and restarts the relay. Every token
-  issued so far stops working; restart the Director so players get new ones.
+Then forward **UDP 19790** on your router to the host.
 
-Forward the UDP port on your router to the host, the same way as the game ports.
+| Command | What it does |
+|---|---|
+| `dune voice-relay enable [--port N] [--max-range CM]` | Build and start the relay (range 1000-50000 cm) |
+| `dune voice-relay status` | Health, identity fingerprint, and whether tokens are issued |
+| `dune voice-relay disable` | Stop and remove the relay; restart the Director to stop tokens |
+| `dune voice-relay rotate-key` | New AppKey; old tokens stop working until the Director restarts |
 
-### Building and testing on its own
+## Client setup
+
+In the client's `gmeshim.ini`:
+
+| Setting | Meaning |
+|---|---|
+| `relay=auto` | Use the game server's address on port 19790 (nothing to hand out) |
+| `relay=auto:PORT` | Same address, another port |
+| `relay=HOST:PORT` | Explicit address |
+| `relay_pin=FINGERPRINT` | Lock the client to this relay from the first connection |
+
+The client remembers the relay's identity on first connect and refuses a different one later,
+so keep the identity file when you move or rebuild the server.
+
+> [!WARNING]
+> The client file modifies the game. Use it only with BattlEye off (`-nobattleye`) on
+> self-hosted servers. A modified client on an official server risks a ban.
+
+## Building
 
 ```bash
-docker build -t dune-voice-relay .   # runs go test ./... before building
 go test ./...                        # Go 1.26
+docker build -t dune-voice-relay .   # runs the tests, then builds
 ```
 
-The binary is configured through environment variables:
+### Configuration
 
 | Variable | Default | Meaning |
 |---|---|---|
 | `VOICE_RELAY_LISTEN` | `:19790` | UDP listen address |
-| `VOICE_RELAY_APPKEY_FILE` | `/run/secrets/gme-appkey` | GME AppKey (16 letters and digits), the same one the Director uses |
-| `VOICE_RELAY_IDENTITY_FILE` | `/run/secrets/voice-relay-identity` | The relay's long-term identity key |
-| `VOICE_RELAY_APPID` | | GME AppID the Director writes into tokens |
-| `VOICE_RELAY_ROOM_PREFIX` | | Only accept rooms belonging to this battlegroup |
-| `VOICE_RELAY_MAX_RANGE` | `10000` | Voice range cap in cm (1000-50000) |
-| `VOICE_RELAY_LOG_PINGS` | | `1` logs every PING's source address, for checking a port forward |
+| `VOICE_RELAY_APPKEY_FILE` | `/run/secrets/gme-appkey` | GME AppKey, shared with the Director |
+| `VOICE_RELAY_IDENTITY_FILE` | `/run/secrets/voice-relay-identity` | Relay's long-term identity key |
+| `VOICE_RELAY_APPID` | | GME AppID in the Director's tokens |
+| `VOICE_RELAY_ROOM_PREFIX` | | Only accept this battlegroup's rooms |
+| `VOICE_RELAY_MAX_RANGE` | `10000` | Range cap in cm (1000-50000) |
+| `VOICE_RELAY_LOG_PINGS` | | `1` logs PING sources, for checking a port forward |
 
-Flags: `-healthcheck` pings the local relay and exits 0 if it answers; `-fingerprint` prints the
-identity's fingerprint.
-
-## How clients find it
-
-With `relay=auto` in the client's `gmeshim.ini`, the client uses the address of the server the
-game is logged into and port 19790, so nothing per-server needs handing out. `auto:<port>`
-changes the port; `relay=host:port` sets both.
-
-The client remembers the relay's identity the first time it connects to an address and refuses
-a different one later. To protect the first connection too, give players the fingerprint from
-`dune voice-relay status` and have them set `relay_pin=<fingerprint>` in `gmeshim.ini`. Keep the
-identity file when you move or rebuild the server.
+Flags: `-healthcheck` exits 0 if the local relay answers; `-fingerprint` prints the identity
+fingerprint. The wire protocol is documented in [`protocol.go`](protocol.go).
 
 ## Security
 
-- Each client must present the voice token the Director issues at login. The relay decrypts it
-  with the GME AppKey and checks that the voice ID and room match what the client claims, that
-  the room belongs to this battlegroup, and that every fixed field is what the Director writes.
-- An address that fails to log in 5 times within a minute is refused new handshakes for a minute.
-- A connected voice ID can only be taken over from the same IP, or after its session has been
-  silent for 3 seconds.
-- A client only starts a session after proving it receives at its address (a returned cookie).
-  No reply to an unproven address is larger than the packet that caused it, so the relay can't
-  be used to flood someone else.
-- The token is only sent after an X25519 key exchange. All later traffic is AES-128-GCM with
-  per-direction keys, sequence numbers and a replay window.
-- Clients only receive audio from players in the same room (map instance) within range.
+- **Login:** every client presents the voice token the Director issued. The relay decrypts it
+  with the AppKey and checks the voice ID, room, battlegroup and every fixed field.
+- **Encryption:** the token is only sent after an X25519 key exchange; all traffic after that
+  is AES-128-GCM with per-direction keys and a replay window.
+- **Abuse limits:** 5 failed logins a minute locks an address out for a minute. A connected
+  voice ID can only be taken over from the same IP or after 3 s of silence. Sessions start only
+  after a return-address cookie, and replies to unproven addresses are never larger than the
+  request, so the relay can't be used to flood anyone.
+- **Scope:** clients only receive players in the same map instance and within range.
 
 ### Known limits
 
-- **Positions come from the client.** A modified client can claim to stand anywhere in its room
-  and hear the players near that spot.
-- **Funcom's token format has no signature.** A player holding a token can edit it without the
-  key; a careful edit to part of the voice ID or room can get through, letting that player speak
-  as someone else on the same battlegroup. Tokens never expire on their own; `rotate-key`
-  invalidates them. Signed tokens are planned.
-
-The wire protocol is documented in [`protocol.go`](protocol.go).
-
-## The client file
-
-The gme-voice-shim file modifies the game client. Only use it with BattlEye off (`-nobattleye`)
-on self-hosted servers: a modified client file on an official server risks a ban.
+- **Positions come from the client.** A modified client can claim any spot in its map and hear
+  players there.
+- **Tokens aren't signed.** Funcom's format can be edited without the key; a careful edit can
+  impersonate another player on the same battlegroup. Tokens never expire on their own, so
+  `rotate-key` is the way to revoke them. Signed tokens are planned.
 
 ## Credits
 
-- **Red-Blink** (maintainer of Dune Docker): the original GME voice hand-off, which established
-  that the client's AppID is fixed in `Audio.pak` and started this work.
-- **Kenny**: in-game testing as the second player, including the first two-player session where
-  both players heard each other through the relay.
+- **Red-Blink**, maintainer of Dune Docker, for the original GME voice research that started
+  this work.
+- **Kenny**, for in-game testing as the second player, including the first session where two
+  players heard each other through the relay.
