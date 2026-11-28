@@ -4,6 +4,8 @@
 
 **Proximity voice chat for self-hosted Dune: Awakening servers**
 
+A tool in the [DuneDocker.app](https://dunedocker.app/) family.
+
 ![Go](https://img.shields.io/badge/Go-1.26-00ADD8) ![Docker](https://img.shields.io/badge/Docker-Ready-brightgreen) ![Transport](https://img.shields.io/badge/Transport-UDP%2019790-blue) ![Encryption](https://img.shields.io/badge/Encryption-X25519%20%2B%20AES--GCM-blue) ![Self--Hosted](https://img.shields.io/badge/Self--Hosted-Yes-brightgreen) ![Status](https://img.shields.io/badge/Status-Experimental-orange) [![License](https://img.shields.io/badge/License-MIT-brightgreen)](LICENSE) [![DuneDocker.app](https://img.shields.io/badge/Website-DuneDocker.app-f47fff)](https://dunedocker.app/)
 
 </div>
