@@ -56,6 +56,12 @@ In the client's `gmeshim.ini`:
 The client remembers the relay's identity on first connect and refuses a different one later,
 so keep the identity file when you move or rebuild the server.
 
+> [!NOTE]
+> **Playing on several servers:** keep `relay=auto` and leave `relay_pin` unset. The client then
+> follows whichever server you join and remembers each relay separately. `relay_pin` is a single
+> value for every server, so any other server's relay is refused; and `relay=HOST:PORT` always
+> uses that one relay, which rejects you on other servers.
+
 > [!WARNING]
 > The client file modifies the game. Use it only with BattlEye off (`-nobattleye`) on
 > self-hosted servers. A modified client on an official server risks a ban.
