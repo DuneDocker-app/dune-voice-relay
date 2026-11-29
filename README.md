@@ -2,8 +2,6 @@
 
 <img src="docs/dune-voice-relay-banner.png" alt="Dune Voice Relay, DuneDocker.app" width="800">
 
-# Dune Voice Relay
-
 **Proximity voice chat for self-hosted Dune: Awakening servers**
 
 A tool in the [DuneDocker.app](https://dunedocker.app/) family.
