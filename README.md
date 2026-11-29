@@ -1,5 +1,7 @@
 <div align="center">
 
+<img src="docs/Golden%20Dune%20Voice%20Relay%20Banner.png" alt="Dune Voice Relay, DuneDocker.app" width="800">
+
 # Dune Voice Relay
 
 **Proximity voice chat for self-hosted Dune: Awakening servers**
