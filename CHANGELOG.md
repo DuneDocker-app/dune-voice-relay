@@ -1,12 +1,18 @@
 # Changelog
 
-## 0.1.1 - Unreleased
+## 0.2.0 - Unreleased
 
-- A session ends when its voice token expires. Before, a client that stayed connected could keep
-  listening past the token's lifetime.
+- A presence feed (`-presence`, the `presence` image target) tells the relay who is online, kicked,
+  banned or voice blocked, from the game database and the server's rules. Kicked, banned and departed
+  players' tokens stop working; a voice-blocked player hears others but isn't heard.
+- A session ends when its voice token expires, unless the game says the player is online (up to 7
+  days). Before, a client that stayed connected could keep listening past the token's lifetime.
+- `-sessions` prints who is connected.
 - After a map change, a player's position from the old map is no longer used in the new one.
+- The per-minute summary counts audio frames dropped for voice-blocked players.
 
-Protocol, token format and token library are unchanged; only the relay needs to restart.
+Protocol, token format and token library are unchanged, and clients don't need an update. Without the
+feed the relay works as before, with strict token expiry.
 
 ### Compatibility
 

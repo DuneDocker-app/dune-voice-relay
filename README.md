@@ -74,7 +74,7 @@ so keep the identity file when you move or rebuild the server.
 
 | Path | What it is |
 |---|---|
-| `*.go` | The relay (one `package main`): `protocol.go` is the wire spec, `token.go` the signed tokens, `server.go` routing and limits |
+| `*.go` | The relay (one `package main`): `protocol.go` is the wire spec, `token.go` the signed tokens, `server.go` routing and limits, `presence.go` and `feed.go` kicks, bans and voice blocks |
 | `authbuffer/` | The replacement `libAuthbuffer.so` the Director loads to issue signed tokens, plus the tools that test it |
 | `docs/` | Images for this README, and [how to release](docs/RELEASING.md) |
 | `scripts/sync-to-selfhost.sh` | Copies the relay into a Dune Docker checkout (`runtime/voice-relay/`) |
@@ -117,8 +117,18 @@ gh attestation verify oci://ghcr.io/dunedocker-app/dune-voice-relay:VERSION --re
 | `VOICE_RELAY_ROOM_PREFIX` | | Only accept this battlegroup's rooms |
 | `VOICE_RELAY_MAX_RANGE` | `10000` | Range cap in cm (1000-50000) |
 | `VOICE_RELAY_LOG_PINGS` | | `1` logs PING sources, for checking a port forward |
+| `VOICE_RELAY_PRESENCE_FILE` | `/run/voice-presence/state.tsv` | What the presence feed says; optional |
+| `VOICE_RELAY_SESSIONS_FILE` | `/run/voice/sessions.tsv` | Where the relay lists who is connected (a tmpfs) |
 
-Flags: `-version` prints the version; `-healthcheck` exits 0 if the local relay answers; `-fingerprint` prints the identity
+The presence feed (`docker build --target presence`) reads `PGHOST`, `PGPORT`, `PGUSER`, `PGDATABASE` and
+`PGPASSWORD`, plus:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `VOICE_PRESENCE_RULES_DIR` | `/run/voice-moderation` | `rules.tsv` (voice blocks, bans) and `kicks.tsv` |
+| `VOICE_PRESENCE_OUT_DIR` | `/run/voice-presence` | Where it writes `state.tsv` for the relay |
+
+Flags: `-version` prints the version; `-presence` runs the presence feed; `-sessions` prints who is connected; `-healthcheck` exits 0 if the local relay answers; `-fingerprint` prints the identity
 fingerprint; `-mint-token -voice ID -room ROOM [-ttl H] [-hints ...] [-expired]` prints a signed
 token for tests. The wire protocol is documented in [`protocol.go`](protocol.go).
 
@@ -131,13 +141,15 @@ once a minute while anyone is connected.
   loads `authbuffer/`'s library instead of its own and issues tokens signed with HMAC-SHA256
   over the AppKey, valid for 24 hours by default. The relay checks the signature, the expiry,
   the voice ID, room and battlegroup, and refuses the Director's stock (unsigned) tokens. A
-  session ends when its token expires.
+  session ends when its token expires, unless the game says the player is online.
 - **Encryption:** the token is only sent after an X25519 key exchange; all traffic after that
   is AES-128-GCM with per-direction keys and a replay window.
 - **Abuse limits:** 5 failed logins a minute locks an address out for a minute. A connected
   voice ID can only be taken over from the same IP or after 3 s of silence. Sessions start only
   after a return-address cookie, and replies to unproven addresses are never larger than the
   request, so the relay can't be used to flood anyone.
+- **Moderation:** kicked and banned players lose voice, and a voice-blocked player isn't heard. The relay
+  has no database access: it reads one file from the presence feed, which opens no port.
 - **Scope:** clients only receive players in the same map instance and within range.
 
 ### Known limits
@@ -145,8 +157,8 @@ once a minute while anyone is connected.
 - **Positions come from the client.** A modified client can claim any spot in its map and hear
   players there.
 - **A leaked token works until it expires**, though only from the owner's IP while the owner is
-  connected. So does a token of a player who logged out or was kicked. `rotate-key` plus a
-  Director restart ends every token at once.
+  connected, and with the presence feed only until the owner leaves the game, changes map or is kicked.
+  `rotate-key` plus a Director restart ends every token at once.
 - **A game update could change how the Director calls the token library.** The relay would then
   log `stock Director token` or reject every token until the library is updated.
 
