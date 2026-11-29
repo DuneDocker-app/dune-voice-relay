@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copies the relay from this repo into a Dune Docker checkout's runtime/voice-relay/, which must
 # stay an identical copy. Only the files Git tracks here are copied, minus this repo's own
-# README, license, docs, scripts and CI.
+# README, changelog, license, docs, scripts and CI.
 #
 #   scripts/sync-to-selfhost.sh <dune-docker checkout>          copy, and delete files gone here
 #   scripts/sync-to-selfhost.sh --check <dune-docker checkout>  list differences; exit 1 if any
@@ -22,7 +22,7 @@ dest="$(cd "$1" && pwd)/runtime/voice-relay"
 [ -d "$dest" ] || { echo "$dest does not exist: is $1 a Dune Docker checkout?" >&2; exit 2; }
 
 # The relay's files: tracked here, outside this repo's own extras.
-mapfile -t files < <(git -C "$src" ls-files | grep -Ev '^(README\.md|LICENSE|\.gitignore|docs/|scripts/|\.github/)')
+mapfile -t files < <(git -C "$src" ls-files | grep -Ev '^(README\.md|CHANGELOG\.md|LICENSE|\.gitignore|docs/|scripts/|\.github/)')
 [ "${#files[@]}" -gt 0 ] || { echo "no relay files found in $src" >&2; exit 2; }
 
 diffs=0

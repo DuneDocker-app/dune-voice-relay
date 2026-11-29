@@ -19,3 +19,5 @@ jobs:
         run: docker build -t dune-voice-relay:ci .
       - name: Check the sync script
         run: bash -n scripts/sync-to-selfhost.sh
+      - name: Check the version and changelog
+        run: scripts/release.sh check
