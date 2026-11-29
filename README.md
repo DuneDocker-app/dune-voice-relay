@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/Golden%20Dune%20Voice%20Relay%20Banner.png" alt="Dune Voice Relay, DuneDocker.app" width="800">
+<img src="docs/dune-voice-relay-banner.png" alt="Dune Voice Relay, DuneDocker.app" width="800">
 
 # Dune Voice Relay
 
