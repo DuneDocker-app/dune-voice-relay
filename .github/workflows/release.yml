@@ -1,0 +1,99 @@
+name: Release
+
+# A v* tag on main builds the image and the files, and opens a draft release to review and publish.
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  release:
+    name: Build and draft the release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write      # create the draft release
+      packages: write      # push the image
+      id-token: write      # sign the attestations
+      attestations: write
+    env:
+      TAG: ${{ github.ref_name }}
+      IMAGE: ghcr.io/dunedocker-app/dune-voice-relay
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          scripts/release.sh check "$TAG"
+          git merge-base --is-ancestor HEAD origin/main || { echo "$TAG is not on main" >&2; exit 1; }
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "a release (or draft) for $TAG already exists" >&2
+            exit 1
+          fi
+
+      - name: Build the image (runs the tests)
+        run: |
+          version="${TAG#v}"
+          docker build --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=$version" \
+            --label "org.opencontainers.image.licenses=MIT" \
+            -t "$IMAGE:$version" .
+          [ "$(docker run --rm "$IMAGE:$version" -version)" = "dune-voice-relay $version" ]
+
+      - name: Collect the release files
+        run: |
+          mkdir dist
+          cid="$(docker create "$IMAGE:${TAG#v}")"
+          docker cp "$cid:/usr/local/bin/dune-voice-relay" dist/dune-voice-relay-linux-amd64
+          docker cp "$cid:/usr/local/lib/dune-voice/libAuthbuffer.so" dist/libAuthbuffer.so
+          docker rm "$cid" >/dev/null
+          (cd dist && sha256sum dune-voice-relay-linux-amd64 libAuthbuffer.so > SHA256SUMS && cat SHA256SUMS)
+
+      - name: Push the image
+        id: push
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version="${TAG#v}"
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GH_TOKEN"
+          docker push "$IMAGE:$version"
+          digest="$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:$version" | cut -d@ -f2)"
+          [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+
+      - name: Attest the image
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-name: ${{ env.IMAGE }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+          create-storage-record: false
+
+      - name: Attest the files
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: dist/*
+
+      - name: Open the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          {
+            scripts/release.sh notes "$TAG"
+            printf '\n### Download\n\n'
+            printf 'Image (`linux/amd64`): `%s:%s@%s`\n\n' "$IMAGE" "${TAG#v}" "$DIGEST"
+            printf '```\n%s\n```\n' "$(cat dist/SHA256SUMS)"
+          } > notes.md
+          gh release create "$TAG" --draft --verify-tag --title "Dune Voice Relay ${TAG#v}" \
+            --notes-file notes.md dist/*

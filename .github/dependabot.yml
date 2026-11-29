@@ -1,0 +1,11 @@
+version: 2
+updates:
+  # The Dockerfile's base images are pinned by digest, so updates arrive as pull requests.
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: weekly
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
