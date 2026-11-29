@@ -5,6 +5,11 @@ updates:
     directory: /
     schedule:
       interval: weekly
+    ignore:
+      # The Director loads libAuthbuffer.so, so its Alpine version has to match the Director's.
+      # Only the digest moves here; change the version by hand.
+      - dependency-name: alpine
+        update-types: ["version-update:semver-major", "version-update:semver-minor"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

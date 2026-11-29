@@ -17,6 +17,9 @@ jobs:
       # checks its exports, writes C-made test tokens, and runs the Go tests against them.
       - name: Build the image (runs the tests)
         run: docker build -t dune-voice-relay:ci .
+      # The build can't notice this: it tests the library on the same base it was built on.
+      - name: Check the token library is built on the Director's Alpine
+        run: grep -qE '^FROM alpine:3\.23(@sha256:[0-9a-f]{64})? AS authbuffer$' Dockerfile
       - name: Check the sync script
         run: bash -n scripts/sync-to-selfhost.sh
       - name: Check the version and changelog
