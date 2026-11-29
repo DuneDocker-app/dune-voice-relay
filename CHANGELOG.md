@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.1.1 - Unreleased
+
+- A session ends when its voice token expires. Before, a client that stayed connected could keep
+  listening past the token's lifetime.
+- After a map change, a player's position from the old map is no longer used in the new one.
+
+Protocol, token format and token library are unchanged; only the relay needs to restart.
+
+### Compatibility
+
+| | |
+|---|---|
+| Wire protocol | 2 |
+| Token format | `DVT2` |
+| Voice shim | 0.3.0 or newer |
+| Game `gmesdk.dll` | 2.5.11.0fa37e19 |
+
+### Testing
+
+Automated tests pass. Not yet tested in the game.
+
 ## 0.1.0 - 2026-11-29
 
 First release.

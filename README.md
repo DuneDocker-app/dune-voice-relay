@@ -130,7 +130,8 @@ once a minute while anyone is connected.
 - **Login:** every client presents a signed voice token. While the relay is enabled, the Director
   loads `authbuffer/`'s library instead of its own and issues tokens signed with HMAC-SHA256
   over the AppKey, valid for 24 hours by default. The relay checks the signature, the expiry,
-  the voice ID, room and battlegroup, and refuses the Director's stock (unsigned) tokens.
+  the voice ID, room and battlegroup, and refuses the Director's stock (unsigned) tokens. A
+  session ends when its token expires.
 - **Encryption:** the token is only sent after an X25519 key exchange; all traffic after that
   is AES-128-GCM with per-direction keys and a replay window.
 - **Abuse limits:** 5 failed logins a minute locks an address out for a minute. A connected
@@ -144,7 +145,8 @@ once a minute while anyone is connected.
 - **Positions come from the client.** A modified client can claim any spot in its map and hear
   players there.
 - **A leaked token works until it expires**, though only from the owner's IP while the owner is
-  connected. `rotate-key` plus a Director restart ends every token at once.
+  connected. So does a token of a player who logged out or was kicked. `rotate-key` plus a
+  Director restart ends every token at once.
 - **A game update could change how the Director calls the token library.** The relay would then
   log `stock Director token` or reject every token until the library is updated.
 
